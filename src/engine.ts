@@ -223,6 +223,13 @@ export class Engine {
     return this.#snapshot.version;
   }
 
+  /** Apply an already-persisted config version atomically (e.g. from DB sync or rollback). */
+  applyVersion(config: Config, version: number): Snapshot {
+    const next = compile(config, version);
+    this.#snapshot = next;
+    return next;
+  }
+
   quote(applicant: Applicant): Quote {
     return evaluate(this.#snapshot, applicant);
   }

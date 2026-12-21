@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { Engine, ValidationError, type Config } from "../src/engine.ts";
+import type { ConfigStore, StoredConfig } from "../src/db.ts";
 import { IntervalIndex } from "../src/interval-index.ts";
-import { app } from "../src/server.ts";
+import { createApp } from "../src/server.ts";
 
 const load = (path: string) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
 const rules = (): Config => load("../config/rules.json");
@@ -107,24 +108,139 @@ test("interval index agrees with a linear scan", () => {
   }
 });
 
-test("HTTP: quote, live update, bad input", async (t) => {
+function createMemoryStore(initial: Config): ConfigStore {
+  const versions = new Map<number, StoredConfig>();
+  let nextVersion = 1;
+  let activeVersion = 0;
+
+  const insert = (config: Config, createdBy: string): StoredConfig => {
+    const entry: StoredConfig = {
+      version: nextVersion++,
+      config: structuredClone(config),
+      createdBy,
+      createdAt: new Date().toISOString(),
+    };
+    versions.set(entry.version, entry);
+    activeVersion = entry.version;
+    return entry;
+  };
+  insert(initial, "seed");
+
+  return {
+    async loadActive() {
+      return versions.get(activeVersion) ?? null;
+    },
+    async seedIfEmpty(config, createdBy) {
+      return versions.get(activeVersion) ?? insert(config, createdBy);
+    },
+    async saveConfig(config, options) {
+      if (options.expectedVersion !== undefined && activeVersion !== options.expectedVersion) {
+        return { status: "conflict", current: activeVersion, expected: options.expectedVersion };
+      }
+      const created = insert(config, options.createdBy ?? "admin");
+      return { status: "ok", version: created.version };
+    },
+    async listVersions(limit = 50) {
+      return [...versions.values()]
+        .sort((a, b) => b.version - a.version)
+        .slice(0, limit)
+        .map((v) => ({
+          version: v.version,
+          createdBy: v.createdBy,
+          createdAt: v.createdAt,
+          active: v.version === activeVersion,
+        }));
+    },
+    async rollback(targetVersion) {
+      const target = versions.get(targetVersion);
+      if (!target) return { status: "not_found" };
+      activeVersion = target.version;
+      return { status: "ok", version: target.version, config: structuredClone(target.config) };
+    },
+    async close() {},
+  };
+}
+
+test("HTTP: quote, auth, versioning, rollback, live update, bad input", async (t) => {
+  const initial = rules();
+  const engine = new Engine(initial);
+  const store = createMemoryStore(initial);
+  const token = "test-admin-secret";
+  const app = createApp({ engine, store, adminToken: token });
+
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   t.after(() => server.close());
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const call = async (method: string, path: string, body: string) => {
-    const response = await fetch(base + path, { method, body });
-    return { status: response.status, body: (await response.json()) as any };
+  const call = async (method: string, path: string, body?: string, headers: Record<string, string> = {}) => {
+    const response = await fetch(base + path, { method, body, headers });
+    return {
+      status: response.status,
+      headers: response.headers,
+      body: (await response.json()) as any,
+    };
   };
+  const auth = { authorization: `Bearer ${token}` };
 
-  assert.equal((await call("POST", "/quote", JSON.stringify(applicant))).body.discounted_price, 368600);
+  // Public health check and quote endpoint (zero auth needed).
+  const health = await call("GET", "/healthz");
+  assert.equal(health.status, 200);
+  assert.deepEqual(health.body, { status: "ok", version: 1, db: "connected" });
+
+  const quoted = await call("POST", "/quote", JSON.stringify(applicant));
+  assert.equal(quoted.status, 200);
+  assert.equal(quoted.headers.get("x-config-version"), "1");
+  assert.equal(quoted.body.discounted_price, 368600);
+
+  // Admin endpoints require valid Bearer token.
+  assert.equal((await call("GET", "/config")).status, 401);
+  assert.equal((await call("GET", "/config/versions")).status, 401);
+  assert.equal((await call("PUT", "/config", JSON.stringify(initial), { authorization: "Bearer wrong" })).status, 401);
+  assert.equal((await call("POST", "/config/validate", JSON.stringify(initial))).status, 401);
+  assert.equal((await call("POST", "/config/rollback", JSON.stringify({ version: 1 }))).status, 401);
+
+  const gotCfg = await call("GET", "/config", undefined, auth);
+  assert.equal(gotCfg.status, 200);
+  assert.equal(gotCfg.headers.get("etag"), '"1"');
+  assert.equal(gotCfg.body.version, 1);
+
+  const validated = await call("POST", "/config/validate", JSON.stringify(initial), auth);
+  assert.equal(validated.status, 200);
+  assert.deepEqual(validated.body, { valid: true, attributes: 3, rules: 10 });
+
   const next = rules();
   next.attributes[2].rules[1].multiplier = 0.9;
   next.overlapPolicy = "lowest";
-  assert.equal((await call("PUT", "/config", JSON.stringify(next))).body.version, 2);
+  const updated = await call("PUT", "/config", JSON.stringify(next), { ...auth, "if-match": '"1"' });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.headers.get("etag"), '"2"');
+  assert.equal(updated.body.version, 2);
   assert.equal((await call("POST", "/quote", JSON.stringify(applicant))).body.final_multiplier, 0.9);
+
+  // Stale If-Match returns 409 Conflict.
+  assert.equal((await call("PUT", "/config", JSON.stringify(next), { ...auth, "if-match": '"1"' })).status, 409);
+
+  // Invalid PUT returns 400 and leaves version 2 live.
+  const bad = rules();
+  bad.attributes[0].rules.shift();
+  assert.equal((await call("PUT", "/config", JSON.stringify(bad), auth)).status, 400);
+  assert.equal((await call("POST", "/quote", JSON.stringify(applicant))).body.final_multiplier, 0.9);
+
+  // Version history + rollback.
+  const versions = await call("GET", "/config/versions", undefined, auth);
+  assert.equal(versions.status, 200);
+  assert.equal(versions.body.versions.length, 2);
+  assert.equal(versions.body.versions[0].version, 2);
+  assert.equal(versions.body.versions[0].active, true);
+
+  assert.equal((await call("POST", "/config/rollback", JSON.stringify({ version: 999 }), auth)).status, 404);
+  const rolledBack = await call("POST", "/config/rollback", JSON.stringify({ version: 1 }), auth);
+  assert.equal(rolledBack.status, 200);
+  assert.equal(rolledBack.body.version, 1);
+  assert.equal((await call("POST", "/quote", JSON.stringify(applicant))).body.final_multiplier, 0.97);
+
   assert.equal((await call("POST", "/quote", "{oops")).status, 400);
-  assert.equal((await call("PUT", "/config", "null")).status, 400);
+  assert.equal((await call("PUT", "/config", "null", auth)).status, 400);
   assert.equal((await call("POST", "/quote", "")).status, 400);
   assert.equal((await call("POST", "/quote", " ".repeat(6 * 1024 * 1024))).status, 413);
   assert.equal((await call("POST", "/nope", "{}")).status, 404);
