@@ -11,13 +11,17 @@ npm run bench
 npm run quote    # samples/input.json -> the output in samples/output.json
 ```
 
-## Run with Docker (App + Postgres)
+## Run with Docker (App + Postgres + Prometheus + Grafana)
 
 ```bash
 cp .env.example .env
-# Edit ADMIN_TOKEN in .env before running in shared environments.
+# Edit ADMIN_TOKEN and GRAFANA_ADMIN_PASSWORD in .env before running in shared environments.
 docker compose up --build
 ```
+
+- App: `http://127.0.0.1:3000` (metrics at `/metrics`)
+- Prometheus: `http://127.0.0.1:9090`
+- Grafana: `http://127.0.0.1:3001` (default `admin` / `admin`, auto-provisioned **Eligibility Engine** dashboard)
 
 The container automatically runs `prisma migrate deploy` on startup and seeds `config/rules.json` as version `1` if the database is empty.
 

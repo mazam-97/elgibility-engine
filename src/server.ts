@@ -3,12 +3,24 @@ import express, { type ErrorRequestHandler } from "express";
 import { requireAdminToken } from "./auth.ts";
 import { PrismaConfigStore, type ConfigStore } from "./db.ts";
 import { Engine, ValidationError, compile, type Config } from "./engine.ts";
+import { MetricsRegistry } from "./metrics.ts";
 
 export interface AppOptions {
   engine: Engine;
   store?: ConfigStore;
   adminToken?: string;
+  metrics?: MetricsRegistry;
 }
+
+const KNOWN_ROUTES = new Set([
+  "/healthz",
+  "/metrics",
+  "/quote",
+  "/config",
+  "/config/versions",
+  "/config/validate",
+  "/config/rollback",
+]);
 
 function parseIfMatch(header: string | undefined): { ok: true; version: number | undefined } | { ok: false; error: string } {
   if (header === undefined) return { ok: true, version: undefined };
@@ -19,10 +31,20 @@ function parseIfMatch(header: string | undefined): { ok: true; version: number |
   return { ok: true, version: Number(trimmed) };
 }
 
-export function createApp({ engine, store, adminToken }: AppOptions) {
+export function createApp({ engine, store, adminToken, metrics = new MetricsRegistry() }: AppOptions) {
   const app = express();
   app.disable("x-powered-by");
   const auth = requireAdminToken(adminToken);
+
+  app.use((request, response, next) => {
+    const start = process.hrtime.bigint();
+    response.on("finish", () => {
+      const durationSec = Number(process.hrtime.bigint() - start) / 1e9;
+      const route = KNOWN_ROUTES.has(request.path) ? request.path : "other";
+      metrics.recordHttpRequest(request.method, route, response.statusCode, durationSec);
+    });
+    next();
+  });
 
   app.get("/healthz", (_request, response) => {
     response.json({
@@ -32,13 +54,23 @@ export function createApp({ engine, store, adminToken }: AppOptions) {
     });
   });
 
+  app.get("/metrics", (_request, response) => {
+    const snapshot = engine.snapshot;
+    const ruleCount = snapshot.attributes.reduce((sum, a) => sum + a.attribute.rules.length, 0);
+    response.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+    response.send(metrics.render(snapshot.version, ruleCount));
+  });
+
   // Every body on JSON endpoints is treated as JSON so `curl -d` works without a header.
   const jsonBody = express.json({ limit: "5mb", type: () => true });
 
   app.post("/quote", jsonBody, (request, response) => {
     const snapshot = engine.snapshot;
+    const t0 = process.hrtime.bigint();
+    const result = engine.quote(request.body);
+    metrics.recordQuoteEvaluation(Number(process.hrtime.bigint() - t0) / 1e9);
     response.setHeader("X-Config-Version", String(snapshot.version));
-    response.json(engine.quote(request.body));
+    response.json(result);
   });
 
   app.get("/config", auth, (_request, response) => {
@@ -70,7 +102,13 @@ export function createApp({ engine, store, adminToken }: AppOptions) {
       return;
     }
     // Validate and compile before touching the DB so bad configs never persist.
-    const candidate = compile(request.body, 0);
+    let candidate;
+    try {
+      candidate = compile(request.body, 0);
+    } catch (error) {
+      metrics.recordConfigUpdate("invalid");
+      throw error;
+    }
 
     if (store) {
       const saved = await store.saveConfig(candidate.config, {
@@ -78,24 +116,28 @@ export function createApp({ engine, store, adminToken }: AppOptions) {
         createdBy: request.header("x-actor") ?? "admin",
       });
       if (saved.status === "conflict") {
+        metrics.recordConfigUpdate("conflict");
         response.status(409).json({
           error: `version conflict: expected ${saved.expected}, current ${saved.current}`,
         });
         return;
       }
       engine.applyVersion(candidate.config, saved.version);
+      metrics.recordConfigUpdate("ok");
       response.setHeader("ETag", `"${saved.version}"`);
       response.json({ version: saved.version });
       return;
     }
 
     if (parsedMatch.version !== undefined && engine.snapshot.version !== parsedMatch.version) {
+      metrics.recordConfigUpdate("conflict");
       response.status(409).json({
         error: `version conflict: expected ${parsedMatch.version}, current ${engine.snapshot.version}`,
       });
       return;
     }
     const version = engine.replace(candidate.config);
+    metrics.recordConfigUpdate("ok");
     response.setHeader("ETag", `"${version}"`);
     response.json({ version });
   });
@@ -112,10 +154,12 @@ export function createApp({ engine, store, adminToken }: AppOptions) {
     }
     const result = await store.rollback(version);
     if (result.status === "not_found") {
+      metrics.recordConfigRollback("not_found");
       response.status(404).json({ error: `version ${version} not found` });
       return;
     }
     engine.applyVersion(result.config, result.version);
+    metrics.recordConfigRollback("ok");
     response.setHeader("ETag", `"${result.version}"`);
     response.json({ version: result.version });
   });

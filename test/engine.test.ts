@@ -244,4 +244,17 @@ test("HTTP: quote, auth, versioning, rollback, live update, bad input", async (t
   assert.equal((await call("POST", "/quote", "")).status, 400);
   assert.equal((await call("POST", "/quote", " ".repeat(6 * 1024 * 1024))).status, 413);
   assert.equal((await call("POST", "/nope", "{}")).status, 404);
+
+  // Prometheus metrics endpoint exposes counters, histograms, and gauges.
+  const metricsResp = await fetch(base + "/metrics");
+  assert.equal(metricsResp.status, 200);
+  const metricsText = await metricsResp.text();
+  assert.match(metricsText, /http_requests_total\{method="POST",route="\/quote",status="200"\}/);
+  assert.match(metricsText, /eligibility_quote_evaluations_total /);
+  assert.match(metricsText, /eligibility_config_version 1/);
+  assert.match(metricsText, /eligibility_config_rules_total 10/);
+  assert.match(metricsText, /eligibility_config_updates_total\{result="ok"\} 1/);
+  assert.match(metricsText, /eligibility_config_updates_total\{result="conflict"\} 1/);
+  assert.match(metricsText, /eligibility_config_rollbacks_total\{result="ok"\} 1/);
+  assert.match(metricsText, /eligibility_config_rollbacks_total\{result="not_found"\} 1/);
 });
