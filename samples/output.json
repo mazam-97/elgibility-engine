@@ -1,0 +1,18 @@
+{
+  "matches": {
+    "fico": [
+      "F1",
+      "F2"
+    ],
+    "price": [
+      "P1",
+      "P2"
+    ],
+    "tenure": [
+      "T2"
+    ]
+  },
+  "final_multiplier": 0.97,
+  "original_price": 380000,
+  "discounted_price": 368600
+}

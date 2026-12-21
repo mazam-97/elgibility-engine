@@ -1,0 +1,25 @@
+{
+  "name": "eligibility-engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "quote": "node src/cli.ts",
+    "start": "node src/server.ts",
+    "test": "node --test test/*.test.ts",
+    "bench": "node src/bench.ts",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "zod": "^4.6.7"
+  }
+}
