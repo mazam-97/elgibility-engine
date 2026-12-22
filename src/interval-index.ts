@@ -4,45 +4,66 @@ export interface Range {
 }
 
 /**
- * Immutable index answering "which ranges contain v?".
+ * Immutable index that answers: "which ranges contain `value`?" (inclusive).
  *
- * Ranges are sorted by `min` and read as an implicit balanced tree (the middle
- * element of a slice is its root). Each node stores the largest `max` in its
- * subtree, so whole subtrees that end before `v` are skipped.
- * Build O(n log n), query O(min(n, (k + 1) log n)), memory O(n).
+ * Ranges are sorted by `min` and treated as a balanced binary tree without
+ * creating node objects: for any half-open slice `[start, end)`, the midpoint
+ * is the root, `[start, mid)` is the left subtree, and `[mid + 1, end)` is the
+ * right subtree. Each node also stores the largest `max` in its subtree so
+ * searches can skip whole subtrees that end before `value`.
+ *
+ * Complexity: build O(n log n), query O(min(n, (k + 1) log n)), memory O(n).
  */
 export class IntervalIndex<T extends Range> {
-  readonly #items: T[];
-  readonly #maxEnd: number[];
+  private readonly sortedRanges: T[];
+  private readonly subtreeMaxEnd: number[];
 
-  constructor(items: readonly T[]) {
-    this.#items = [...items].sort((a, b) => a.min - b.min);
-    this.#maxEnd = new Array<number>(items.length);
-    this.#build(0, items.length);
+  constructor(ranges: readonly T[]) {
+    this.sortedRanges = [...ranges].sort((a, b) => a.min - b.min);
+    this.subtreeMaxEnd = new Array<number>(ranges.length);
+    this.computeSubtreeMax(0, ranges.length);
   }
 
-  #build(lo: number, hi: number): number {
-    if (lo >= hi) return -Infinity;
-    const mid = (lo + hi) >> 1;
-    const end = Math.max(this.#items[mid].max, this.#build(lo, mid), this.#build(mid + 1, hi));
-    this.#maxEnd[mid] = end;
-    return end;
-  }
-
+  /** Returns all ranges where `range.min <= value <= range.max`. */
   query(value: number): T[] {
-    const found: T[] = [];
-    this.#visit(0, this.#items.length, value, found);
-    return found;
+    const matches: T[] = [];
+    this.collectMatches(0, this.sortedRanges.length, value, matches);
+    return matches;
   }
 
-  #visit(lo: number, hi: number, value: number, found: T[]): void {
-    if (lo >= hi) return;
-    const mid = (lo + hi) >> 1;
-    if (this.#maxEnd[mid] < value) return;
-    this.#visit(lo, mid, value, found);
-    const item = this.#items[mid];
-    if (item.min > value) return; // everything to the right starts even later
-    if (value <= item.max) found.push(item);
-    this.#visit(mid + 1, hi, value, found);
+  /** Computes and stores the largest `max` inside the slice `[start, end)`. */
+  private computeSubtreeMax(start: number, end: number): number {
+    if (start >= end) return -Infinity;
+
+    const mid = Math.floor((start + end) / 2);
+    const leftMax = this.computeSubtreeMax(start, mid);
+    const rightMax = this.computeSubtreeMax(mid + 1, end);
+    const subtreeMax = Math.max(this.sortedRanges[mid].max, leftMax, rightMax);
+
+    this.subtreeMaxEnd[mid] = subtreeMax;
+    return subtreeMax;
+  }
+
+  /** In-order search over the slice `[start, end)`, skipping impossible subtrees. */
+  private collectMatches(start: number, end: number, value: number, matches: T[]): void {
+    if (start >= end) return;
+
+    const mid = Math.floor((start + end) / 2);
+
+    // Every range in this subtree ends before `value`, so nothing here can match.
+    if (this.subtreeMaxEnd[mid] < value) return;
+
+    // Check left subtree first: earlier ranges can still have a large `max` covering `value`.
+    this.collectMatches(start, mid, value, matches);
+
+    const current = this.sortedRanges[mid];
+    // Because ranges are sorted by `min`, `current` and everything to its right start too late.
+    if (current.min > value) return;
+
+    if (value <= current.max) {
+      matches.push(current);
+    }
+
+    this.collectMatches(mid + 1, end, value, matches);
   }
 }
